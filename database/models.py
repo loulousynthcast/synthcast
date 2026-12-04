@@ -259,7 +259,7 @@ class WaitlistEntry(Base):
 def init_db():
     """Create all tables. Call once on startup."""
     Base.metadata.create_all(bind=engine)
-    print(f"[DB] Tables created — {DATABASE_URL.split('///')[0]}")
+    print("[DB] Tables created —", DATABASE_URL.split(':')[0])
 
 
 def get_db() -> Session:
