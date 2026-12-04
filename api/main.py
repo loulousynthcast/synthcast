@@ -743,6 +743,161 @@ async def get_knowledge_base(creator_id: str):
     }
 
 
+# ── OBS OVERLAY, USAGE, STYLE ANALYSIS ───────────────────────────────────────
+
+from fastapi import Request as _Request
+from billing.auth import get_current_creator as _get_current_creator
+
+OVERLAY_BASE = os.getenv("OVERLAY_BASE_URL", "https://synthcast.live").rstrip("/")
+ANALYSIS_LIMITS = {
+    "free": int(os.getenv("ANALYSIS_LIMIT_FREE", "2")),
+    "creator": int(os.getenv("ANALYSIS_LIMIT_CREATOR", "15")),
+    "pro": int(os.getenv("ANALYSIS_LIMIT_PRO", "60")),
+}
+
+
+def _overlay_payload(key: str) -> dict:
+    return {"overlay_key": key, "url": OVERLAY_BASE + "/overlay.html?key=" + key}
+
+
+@app.get("/creator/overlay", tags=["creators"])
+async def get_overlay_link(creator=Depends(_get_current_creator)):
+    """Return (and create on first use) the creator's private OBS Browser Source link."""
+    from billing.db_auth_store import ensure_overlay_key
+    key = ensure_overlay_key(creator.creator_id)
+    if not key:
+        raise HTTPException(404, "Creator not found.")
+    return _overlay_payload(key)
+
+
+@app.post("/creator/overlay/regenerate", tags=["creators"])
+async def regenerate_overlay_link(creator=Depends(_get_current_creator)):
+    """Rotate the overlay key (use if the link was shared by accident)."""
+    from billing.db_auth_store import ensure_overlay_key
+    from api import websocket_routes as ws_mod
+    old = ensure_overlay_key(creator.creator_id)
+    key = ensure_overlay_key(creator.creator_id, regenerate=True)
+    if not key:
+        raise HTTPException(404, "Creator not found.")
+    ws_mod.overlay_key_cache.pop(old, None)
+    return _overlay_payload(key)
+
+
+@app.post("/creator/overlay/avatar", tags=["creators"])
+async def set_overlay_avatar(req: dict, creator=Depends(_get_current_creator)):
+    """Set (or clear) the image shown on the overlay avatar. https link or small data: image."""
+    from billing.db_auth_store import update_user
+    url = (req.get("photo_url") or "").strip()
+    if url and not (url.startswith("https://") or url.startswith("data:image/")):
+        raise HTTPException(400, "Use an https:// link to an image.")
+    if len(url) > 400_000:
+        raise HTTPException(400, "Image is too large. Use a link instead.")
+    update_user(creator.creator_id, photo_url=url or None)
+    return {"status": "saved"}
+
+
+@app.get("/creator/usage", tags=["creators"])
+async def get_creator_usage(creator=Depends(_get_current_creator)):
+    from billing.db_auth_store import get_usage, get_user_by_id
+    from api import websocket_routes as ws_mod
+    user = get_user_by_id(creator.creator_id) or {}
+    tier = (user.get("tier") or "free").lower()
+    usage = get_usage(creator.creator_id)
+    return {
+        "tier": tier,
+        "responses_used": usage["responses"],
+        "responses_limit": ws_mod.plan_limit(creator.creator_id, tier),
+        "analyses_used": usage["analyses"],
+        "analyses_limit": ANALYSIS_LIMITS.get(tier, ANALYSIS_LIMITS["creator"]),
+    }
+
+
+@app.post("/creator/analyze-style", tags=["creators"])
+async def analyze_speaking_style(request: _Request, filename: str = "sample.wav",
+                                 creator=Depends(_get_current_creator)):
+    """Learn a creator's speaking style from a recording.
+
+    Body = raw audio bytes (the dashboard sends a 16 kHz mono WAV extracted in the
+    browser, max 25 MB). Whisper transcribes it, GPT summarises how the creator speaks.
+    Nothing is stored; the creator reviews the result and saves it to their Knowledge Base.
+    """
+    import httpx
+    import json as _json
+    from billing.db_auth_store import get_usage, increment_usage, get_user_by_id
+
+    key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not key:
+        raise HTTPException(503, "Style analysis is not configured on the server.")
+
+    user = get_user_by_id(creator.creator_id) or {}
+    tier = (user.get("tier") or "free").lower()
+    limit = ANALYSIS_LIMITS.get(tier, ANALYSIS_LIMITS["creator"])
+    if get_usage(creator.creator_id)["analyses"] >= limit:
+        raise HTTPException(429, "Monthly style-analysis limit reached for your plan.")
+
+    body = await request.body()
+    if not body:
+        raise HTTPException(400, "No audio received.")
+    if len(body) > 25 * 1024 * 1024:
+        raise HTTPException(413, "Recording is too large. Use a clip under about 12 minutes.")
+
+    safe_name = "".join(c for c in filename if c.isalnum() or c in "._-")[:60] or "sample.wav"
+    ctype = "audio/wav" if safe_name.lower().endswith(".wav") else "application/octet-stream"
+
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        tr = await client.post(
+            "https://api.openai.com/v1/audio/transcriptions",
+            headers={"Authorization": "Bearer " + key},
+            files={"file": (safe_name, body, ctype)},
+            data={"model": "whisper-1"},
+        )
+        if tr.status_code != 200:
+            raise HTTPException(502, "Transcription failed. Try a shorter or clearer recording.")
+        transcript = (tr.json().get("text") or "").strip()
+        if len(transcript) < 200:
+            raise HTTPException(422, "Not enough speech detected. Use a recording with at least 30 seconds of you talking.")
+
+        instruction = (
+            "You analyse how a livestreamer speaks so an AI avatar can imitate them. "
+            "Read the transcript and reply with JSON only, with keys: "
+            "speaking_style (2-4 sentences, first person, covering tone, pace, sentence length, humor, "
+            "how they address the audience, and any language mixing), "
+            "signature_phrases (array of up to 8 short phrases or words they actually repeat, copied exactly), "
+            "filler_words (array of up to 6 fillers they overuse), "
+            "languages (array of language names heard). "
+            "Only use what is in the transcript. Do not invent phrases."
+        )
+        an = await client.post(
+            "https://api.openai.com/v1/chat/completions",
+            headers={"Authorization": "Bearer " + key},
+            json={
+                "model": "gpt-4o-mini",
+                "response_format": {"type": "json_object"},
+                "temperature": 0.3,
+                "max_tokens": 600,
+                "messages": [
+                    {"role": "system", "content": instruction},
+                    {"role": "user", "content": transcript[:12000]},
+                ],
+            },
+        )
+        if an.status_code != 200:
+            raise HTTPException(502, "Analysis failed. Please try again.")
+        try:
+            result = _json.loads(an.json()["choices"][0]["message"]["content"])
+        except Exception:
+            raise HTTPException(502, "Analysis returned an unreadable result. Please try again.")
+
+    increment_usage(creator.creator_id, "analyses")
+    return {
+        "speaking_style": str(result.get("speaking_style", ""))[:1200],
+        "signature_phrases": [str(x)[:60] for x in (result.get("signature_phrases") or [])][:8],
+        "filler_words": [str(x)[:30] for x in (result.get("filler_words") or [])][:6],
+        "languages": [str(x)[:30] for x in (result.get("languages") or [])][:5],
+        "transcript_chars": len(transcript),
+    }
+
+
 # ── ADMIN ENDPOINTS ───────────────────────────────────────────────────────────
 
 @app.get("/admin/creators", tags=["admin"])

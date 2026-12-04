@@ -9,7 +9,7 @@ import os
 import uuid
 import time
 from typing import Optional
-from sqlalchemy import create_engine, Column, String, Float, Boolean, Text
+from sqlalchemy import create_engine, Column, String, Float, Boolean, Text, Integer
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from dotenv import load_dotenv
@@ -60,6 +60,16 @@ class AuthUser(Base):
     twitch_channel      = Column(String, nullable=True)
     twitch_token        = Column(String, nullable=True)
     tiktok_handle       = Column(String, nullable=True)
+    overlay_key         = Column(String, nullable=True, index=True)
+
+
+class UsageCounter(Base):
+    """Monthly AI response counter per creator (for plan limits)."""
+    __tablename__ = "usage_counters"
+    creator_id = Column(String, primary_key=True)
+    month      = Column(String, primary_key=True)   # e.g. "2026-12"
+    responses  = Column(Integer, default=0)
+    analyses   = Column(Integer, default=0)
 
 
 Base.metadata.create_all(bind=engine)
@@ -81,6 +91,7 @@ try:
             "ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS signature_phrases TEXT",
             "ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS banned_words TEXT",
             "ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS speaking_style TEXT",
+            "ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS overlay_key VARCHAR",
         ]:
             try:
                 conn.execute(sql_text(col))
@@ -123,6 +134,7 @@ def _row_to_dict(user: AuthUser) -> dict:
         "twitch_channel":      user.twitch_channel,
         "twitch_token":        user.twitch_token,
         "tiktok_handle":       user.tiktok_handle,
+        "overlay_key":         user.overlay_key,
     }
 
 
@@ -181,3 +193,58 @@ def list_all_users() -> list:
     with SessionLocal() as db:
         users = db.query(AuthUser).all()
         return [_row_to_dict(u) for u in users]
+
+
+# ── OVERLAY KEY (OBS Browser Source) ─────────────────────────────────────────
+
+def get_user_by_overlay_key(overlay_key: str) -> Optional[dict]:
+    if not overlay_key or len(overlay_key) < 16:
+        return None
+    with SessionLocal() as db:
+        user = db.query(AuthUser).filter(AuthUser.overlay_key == overlay_key).first()
+        return _row_to_dict(user) if user else None
+
+
+def ensure_overlay_key(creator_id: str, regenerate: bool = False) -> Optional[str]:
+    """Return the creator's overlay key, creating (or rotating) it if needed."""
+    import secrets
+    with SessionLocal() as db:
+        user = db.query(AuthUser).filter(AuthUser.creator_id == creator_id).first()
+        if not user:
+            return None
+        if regenerate or not user.overlay_key:
+            user.overlay_key = secrets.token_urlsafe(24)
+            db.commit()
+            db.refresh(user)
+        return user.overlay_key
+
+
+# ── USAGE COUNTERS (plan limits) ─────────────────────────────────────────────
+
+def _month_key() -> str:
+    return time.strftime("%Y-%m", time.gmtime())
+
+
+def get_usage(creator_id: str) -> dict:
+    with SessionLocal() as db:
+        row = db.query(UsageCounter).filter(
+            UsageCounter.creator_id == creator_id,
+            UsageCounter.month == _month_key()).first()
+        return {"responses": (row.responses or 0) if row else 0,
+                "analyses": (row.analyses or 0) if row else 0}
+
+
+def increment_usage(creator_id: str, field: str = "responses") -> int:
+    """Atomically-ish bump a monthly counter and return the new value."""
+    if field not in ("responses", "analyses"):
+        return 0
+    with SessionLocal() as db:
+        row = db.query(UsageCounter).filter(
+            UsageCounter.creator_id == creator_id,
+            UsageCounter.month == _month_key()).first()
+        if not row:
+            row = UsageCounter(creator_id=creator_id, month=_month_key(), responses=0, analyses=0)
+            db.add(row)
+        setattr(row, field, (getattr(row, field) or 0) + 1)
+        db.commit()
+        return getattr(row, field)
