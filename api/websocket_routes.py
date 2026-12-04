@@ -170,6 +170,14 @@ async def notify(creator_id: str, message: str):
 def plan_limit(creator_id: str, tier: str) -> Optional[int]:
     if creator_id in UNLIMITED_CREATORS:
         return None
+    if UNLIMITED_CREATORS:
+        try:
+            from billing.db_auth_store import get_user_by_id
+            u = get_user_by_id(creator_id) or {}
+            if (u.get("email") or "").lower() in {x.lower() for x in UNLIMITED_CREATORS}:
+                return None
+        except Exception:
+            pass
     return PLAN_LIMITS.get((tier or "free").lower(), PLAN_LIMITS["creator"])
 
 
